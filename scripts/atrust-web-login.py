@@ -43,6 +43,7 @@ from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
 
 CAPTCHA_W, CAPTCHA_H = 272, 192
 AGREE_CLASS = "ix-checkbox-checked"
@@ -142,6 +143,124 @@ def find_username_input(driver):
         if el.is_displayed():
             return el
     return None
+
+
+def read_input_value(driver, kind: str) -> str:
+    """按类型读当前可见输入框的值。
+
+    不用 WebElement.get_attribute("value")：这个页面每次按键都会重渲染，句柄失效后
+    读回的是空字符串，会让人误判成"没写进去"，然后白跑一轮重试。
+    """
+    return driver.execute_script(
+        """
+        const kind = arguments[0];
+        // 页面里有 150x20 的隐形辅助框（无 placeholder），宽的那个才是真正的输入框
+        const el = Array.from(document.querySelectorAll('input'))
+          .filter(i => i.type === kind)
+          .sort((a, b) => b.getBoundingClientRect().width - a.getBoundingClientRect().width)[0];
+        return el && el.getBoundingClientRect().width > 0 ? el.value : null;
+        """,
+        kind,
+    ) or ""
+
+
+def type_into(driver, el, text: str, kind: str = "text") -> str:
+    """聚焦元素后用真实键盘事件整体替换内容，返回写入后的 value。
+
+    比 el.send_keys 稳：元素被重渲染替换时 WebElement.send_keys 会打进失效节点，
+    而 ActionChains 走的是"当前焦点 + 键盘"，重渲染后焦点仍在同一个框里。
+    真实按键也是唯一能让 Vue 的 model 同步的方式——只改 DOM 的 value 时点登录会
+    被判定成"未输入密码"。
+    """
+    el.click()
+    ActionChains(driver).key_down(Keys.CONTROL).send_keys("a").key_up(Keys.CONTROL) \
+        .send_keys(Keys.DELETE).perform()
+    time.sleep(0.15)
+    ActionChains(driver).send_keys(text).perform()
+    time.sleep(0.25)
+    return read_input_value(driver, kind)
+
+
+def fill_username(driver, username: str) -> str:
+    for _ in range(2):
+        el = find_username_input(driver)
+        if el is None:
+            break
+        got = type_into(driver, el, username)
+        if got == username:
+            return got
+        # 键盘没写进去时退回 JS 原生 setter
+        got = fill_username_js(driver, username)
+        if got == username:
+            return got
+        time.sleep(1)
+    return ""
+
+
+def fill_username_js(driver, username: str) -> str:
+    """用 JS 原生 setter 写账号框，返回实际写入的值。
+
+    为什么不用 send_keys：账号框一被 focus/clear 就触发 Vue 重渲染，WebElement
+    句柄失效，send_keys 打进一个已被替换的节点，读回来是空字符串。
+    """
+    js = """
+    const args = arguments[0];
+    const inputs = Array.from(document.querySelectorAll('input'));
+    const user = inputs.filter(i => i.type === 'text')
+      .sort((a, b) => b.getBoundingClientRect().width - a.getBoundingClientRect().width)[0];
+    if (!user) return '';
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(user, args.username);
+    user.dispatchEvent(new Event('input', {bubbles: true}));
+    user.dispatchEvent(new Event('change', {bubbles: true}));
+    return user.value;
+    """
+    return driver.execute_script(js, {"username": username}) or ""
+
+
+def fill_password_keys(driver, password: str) -> int:
+    """用真实键盘事件填密码，返回 DOM 里密码的长度。
+
+    密码框必须走 send_keys：JS setter 只改 DOM 的 value，Vue 的 model 不会更新，
+    点登录时页面仍判定"未输入密码"。真实按键事件才能同步到组件状态。
+    """
+    el = find_password_input(driver)
+    if el is None:
+        return -1
+    got = type_into(driver, el, password, kind="password")
+    return len(got)
+
+
+def wait_login_form(driver, timeout: float = 25.0) -> bool:
+    """等登录表单真正渲染出来（有可见的文本输入框）。
+
+    恢复会话 cookie 之后 SPA 会先显示"温馨提示/下载客户端"这类视图，登录表单还没挂载。
+    直接填表会打到一个不存在或宽度为 0 的节点上，读回全是空值。
+    """
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            if driver.execute_script(
+                "return Array.from(document.querySelectorAll('input'))"
+                ".some(i => i.type === 'text' && i.getBoundingClientRect().width > 0)"
+            ):
+                return True
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return False
+
+
+def dump_inputs(driver) -> str:
+    return driver.execute_script(
+        """
+        const out = Array.from(document.querySelectorAll('input')).map(i => {
+          const r = i.getBoundingClientRect();
+          return {type: i.type, ph: i.placeholder, w: Math.round(r.width), h: Math.round(r.height), val: i.value};
+        });
+        return JSON.stringify({url: location.href, count: out.length, inputs: out});
+        """
+    ) or ""
 
 
 def ensure_agreement(driver) -> bool:
@@ -284,31 +403,37 @@ def main() -> int:
 
     # 3. 正常登录：勾协议 -> 账号 -> 密码 -> 点登录
     #    刷新后 SPA 可能还在重渲染，填完要校验，必要时重填。
-    print("agree:", ensure_agreement(driver))
-    pwd_el = None
-    for attempt in range(3):
-        user_el = find_username_input(driver)
-        if user_el and args.username and not (user_el.get_attribute("value") or ""):
-            user_el.click()
-            user_el.clear()
-            user_el.send_keys(args.username)
-        pwd_el = find_password_input(driver)
-        if pwd_el is None:
-            time.sleep(1.5)
-            continue
-        if args.password:
-            pwd_el.click()
-            pwd_el.clear()
-            pwd_el.send_keys(args.password)
-        if pwd_el.get_attribute("value"):
-            break
-        print(f"password empty after fill, retry {attempt + 1}")
-        time.sleep(1.5)
-    if pwd_el is None:
-        print("password-input-not-found:", driver.current_url)
+    if not wait_login_form(driver):
+        print("login-form-not-ready:", dump_inputs(driver))
         return 12
-    if not (pwd_el.get_attribute("value") or ""):
+    print("agree:", ensure_agreement(driver))
+    # 门户的账号框只收本地部分（chen_zebin），域名由页面自己拼；写完整 UPN 会被
+    # 规整回本地部分。所以这里要和页面保持一致，否则读回校验永远对不上。
+    want_user = args.username.split("@")[0] if "@" in args.username else args.username
+    got_user, pwd_len = "", -1
+    for attempt in range(3):
+        # 先读宽的那个真实输入框：门户通常已经把上次登录的本地账号预填好了，
+        # 已经对了就别再碰它 —— 页面上还有 150x20 的隐形辅助框，写进去等于白写。
+        current = read_input_value(driver, "text")
+        if want_user and current != want_user:
+            got_user = fill_username(driver, want_user)
+        else:
+            got_user = current
+        # 写账号框可能把密码清空，所以密码永远最后填，并且用真实按键事件。
+        pwd_len = fill_password_keys(driver, args.password)
+        if pwd_len > 0 and (not want_user or got_user == want_user):
+            break
+        print(f"fields unstable after fill (user={got_user!r} pwd_len={pwd_len}), retry {attempt + 1}")
+        time.sleep(1.5)
+    if pwd_len <= 0:
         print("password-not-set")
+        return 12
+    if want_user and got_user != want_user:
+        print(f"username-not-set: expected {want_user!r} got {got_user!r}")
+        return 12
+    # 点登录前再确认：任何意外的重渲染都可能把密码清掉
+    if fill_password_keys(driver, args.password) <= 0:
+        print("password-cleared-before-submit")
         return 12
     if not click_login(driver):
         print("login-button-not-found")
