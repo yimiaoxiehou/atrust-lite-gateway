@@ -283,7 +283,8 @@ python3 scripts/atrust-captcha.py login --server https://atrust.example.com --co
 ATRUST_USERNAME=user@example.com python3 scripts/atrust-web-login.py --cdp http://127.0.0.1:55555
 
 # 自愈
-ATRUST_HEALTH_TARGET=10.0.0.10:5432 bash scripts/atrust-relogin.sh --check
+# 目标优先取 runtime.env 里的 ATRUST_HEALTH_TARGET，没有则只做 SOCKS 存活探测
+bash scripts/atrust-relogin.sh --check
 ```
 
 一旦存下 `tid` / `tid.sig`，后续登录可以完全跳过图形验证码。完整协议说明、错误码表，

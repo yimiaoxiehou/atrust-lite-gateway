@@ -142,11 +142,16 @@ bash scripts/atrust-relogin.sh --coords "132,78 156,97 78,31"
 
 ```bash
 bash scripts/atrust-relogin.sh --check          # 期望 exit 0
-curl -x socks5h://127.0.0.1:1081 http://10.0.0.10:5432   # 应能握手
+curl -x socks5h://127.0.0.1:1081 telnet://<内网host>:<port>   # 应能握手
 ```
 
-`--check` 的退出码：`0` 隧道正常 · `10` 需要验证码坐标 · `11` 需要 TOTP ·
-`12` 登录失败。
+`--check` 只做探测，退出码就两个：`0` 隧道正常 · `1` 不通。
+真正重登（不带 `--check`）才可能返回 `10` 需要验证码坐标 · `11` 需要 TOTP ·
+`12` 登录或容器状态有问题。
+
+不带 `--check` 时，脚本会先探测一次：通了就直接退出，不会重复登录。探测目标优先取
+`ATRUST_HEALTH_TARGET`（环境变量或 `runtime.env` 均可）；两个地方都没有配置时只做
+SOCKS 存活探测并明确标注"未做端到端验证"，不会拿占位地址当真实目标去判死。
 
 ## 5. 自愈
 

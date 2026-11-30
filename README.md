@@ -324,7 +324,8 @@ python3 scripts/atrust-captcha.py login --server https://atrust.example.com --co
 ATRUST_USERNAME=user@example.com python3 scripts/atrust-web-login.py --cdp http://127.0.0.1:55555
 
 # self-healing
-ATRUST_HEALTH_TARGET=10.0.0.10:5432 bash scripts/atrust-relogin.sh --check
+# reads ATRUST_HEALTH_TARGET from the env file, or probes SOCKS liveness only
+bash scripts/atrust-relogin.sh --check
 ```
 
 Once `tid` / `tid.sig` are saved, subsequent logins skip the captcha entirely.

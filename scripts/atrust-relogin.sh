@@ -22,8 +22,15 @@ CONTAINER="${ATRUST_CONTAINER:-atrust-autologin}"
 ENV_FILE="${ATRUST_ENV_FILE:-/etc/atrust-vpn/runtime.env}"
 SOCKS_HOST="${ATRUST_SOCKS_HOST:-127.0.0.1}"
 SOCKS_PORT="${ATRUST_SOCKS_PORT:-1081}"
-# 隧道健康检查目标（内网任意可达的 host:port），务必按自己的内网改成真实地址。
-HEALTH_TARGET="${ATRUST_HEALTH_TARGET:-10.0.0.10:5432}"
+# 隧道健康检查目标（内网任意可达的 host:port）。优先取环境变量，其次 runtime.env。
+# 两者都没有时不做 TCP 探测，只做 SOCKS 存活探测——宁可报"未验证"，也不要拿一个
+# 编造出来的地址当真实目标（那会稳定产生假阴性的 tunnel-down）。
+ENV_HEALTH_TARGET=""
+if [[ -z "${ATRUST_HEALTH_TARGET:-}" && -r "${ENV_FILE}" ]]; then
+  ENV_HEALTH_TARGET="$(sed -n 's/^[[:space:]]*ATRUST_HEALTH_TARGET[[:space:]]*=[[:space:]]*//p' "${ENV_FILE}" \
+    | head -1 | tr -d '\042\047\015')"
+fi
+HEALTH_TARGET="${ATRUST_HEALTH_TARGET:-${ENV_HEALTH_TARGET}}"
 CAPTCHA_OUT="${ATRUST_CAPTCHA_OUT:-/tmp/atrust-captcha-web.png}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOGIN_SCRIPT="${SCRIPT_DIR}/atrust-web-login.py"
@@ -59,12 +66,35 @@ except Exception:
 PY
 }
 
-if tunnel_ok; then
-  echo "tunnel-ok  (socks ${SOCKS_HOST}:${SOCKS_PORT} -> ${HEALTH_TARGET})"
+liveness_ok() {
+  python3 - "$SOCKS_HOST" "$SOCKS_PORT" <<'PY'
+import socket, sys
+sh, sp = sys.argv[1], int(sys.argv[2])
+try:
+    s = socket.create_connection((sh, sp), 6)
+    s.settimeout(6)
+    s.sendall(b"\x05\x01\x00")
+    sys.exit(0 if s.recv(2) == b"\x05\x00" else 1)
+except Exception:
+    sys.exit(1)
+PY
+}
+
+probe_ok() {
+  if [[ -n "${HEALTH_TARGET}" ]]; then tunnel_ok; else liveness_ok; fi
+}
+
+probe_label() {
+  if [[ -n "${HEALTH_TARGET}" ]]; then printf 'socks %s:%s -> %s' "$SOCKS_HOST" "$SOCKS_PORT" "$HEALTH_TARGET"
+  else printf 'socks %s:%s（未配置 ATRUST_HEALTH_TARGET，仅存活探测）' "$SOCKS_HOST" "$SOCKS_PORT"; fi
+}
+
+if probe_ok; then
+  echo "tunnel-ok  ($(probe_label))"
   exit 0
 fi
 
-echo "tunnel-down (${HEALTH_TARGET} 不通)"
+echo "tunnel-down ($(probe_label) 不通)"
 if [[ "$MODE" == "check" ]]; then
   exit 1
 fi
@@ -115,7 +145,7 @@ case "$RC" in
     docker cp "$CONTAINER":/tmp/atrust-web-captcha.png "$CAPTCHA_OUT" >/dev/null 2>&1 || true
     for _ in 1 2 3 4 5 6; do
       sleep 5
-      if tunnel_ok; then echo "tunnel-restored"; exit 0; fi
+      if probe_ok; then echo "tunnel-restored"; exit 0; fi
     done
     echo "登录返回成功但隧道仍未起，检查客户端日志" >&2
     exit 12
