@@ -154,14 +154,52 @@ def read_input_value(driver, kind: str) -> str:
     return driver.execute_script(
         """
         const kind = arguments[0];
-        // 页面里有 150x20 的隐形辅助框（无 placeholder），宽的那个才是真正的输入框
-        const el = Array.from(document.querySelectorAll('input'))
-          .filter(i => i.type === kind)
-          .sort((a, b) => b.getBoundingClientRect().width - a.getBoundingClientRect().width)[0];
-        return el && el.getBoundingClientRect().width > 0 ? el.value : null;
+        const all = Array.from(document.querySelectorAll('input')).filter(i => i.type === kind);
+        // 优先用 placeholder 认出真正的框（页面里还有 150x20 的隐形辅助框）
+        const byPh = all.find(i => /账号|账户|用户名|account|username/i.test(i.placeholder || ''));
+        const pick = byPh || all.sort((a, b) => b.getBoundingClientRect().width - a.getBoundingClientRect().width)[0];
+        return pick && pick.getBoundingClientRect().width > 0 ? pick.value : null;
         """,
         kind,
     ) or ""
+
+
+def js_focus_input(driver, kind: str) -> bool:
+    """按 placeholder 找到真正的输入框并在页内聚焦、清空。返回是否找到。"""
+    return bool(driver.execute_script(
+        """
+        const kind = arguments[0];
+        const all = Array.from(document.querySelectorAll('input')).filter(i => i.type === kind);
+        const byPh = /账号|账户|用户名|account|username/i;
+        const el = kind === 'text'
+          ? (all.find(i => byPh.test(i.placeholder || ''))
+             || all.sort((a, b) => b.getBoundingClientRect().width - a.getBoundingClientRect().width)[0])
+          : all.sort((a, b) => b.getBoundingClientRect().width - a.getBoundingClientRect().width)[0];
+        if (!el || el.getBoundingClientRect().width === 0) return false;
+        el.focus();
+        document.getSelection && el.select && el.select();
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(el, '');
+        el.dispatchEvent(new Event('input', {bubbles: true}));
+        return true;
+        """,
+        kind,
+    ))
+
+
+def fill_field(driver, kind: str, text: str) -> str:
+    """聚焦后用 CDP 插入文本，返回写入后的值。
+
+    为什么不用 WebElement.send_keys：这个页面的输入框被 Vue 包了一层，元素句柄在每次
+    重渲染后失效，send_keys 会打到已替换的节点（读回空），甚至叠加到旧内容上
+    （16 位密码变成 32 位）。CDP 的 Input.insertText 走的是"当前焦点 + 真实输入事件"，
+    既不依赖句柄，也能同步到 v-model。
+    """
+    if not js_focus_input(driver, kind):
+        return ""
+    driver.execute_cdp_cmd("Input.insertText", {"text": text})
+    time.sleep(0.3)
+    return read_input_value(driver, kind)
 
 
 def type_into(driver, el, text: str, kind: str = "text") -> str:
@@ -205,9 +243,9 @@ def fill_username_js(driver, username: str) -> str:
     """
     js = """
     const args = arguments[0];
-    const inputs = Array.from(document.querySelectorAll('input'));
-    const user = inputs.filter(i => i.type === 'text')
-      .sort((a, b) => b.getBoundingClientRect().width - a.getBoundingClientRect().width)[0];
+    const inputs = Array.from(document.querySelectorAll('input')).filter(i => i.type === 'text');
+    const user = inputs.find(i => /账号|账户|用户名|account|username/i.test(i.placeholder || ''))
+      || inputs.sort((a, b) => b.getBoundingClientRect().width - a.getBoundingClientRect().width)[0];
     if (!user) return '';
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
     setter.call(user, args.username);
@@ -428,7 +466,7 @@ def main() -> int:
         print("login-form-not-ready:", dump_inputs(driver))
         return 12
     print("agree:", ensure_agreement(driver))
-    # 门户的账号框只收本地部分（chen_zebin），域名由页面自己拼；写完整 UPN 会被
+    # 门户的账号框只收本地部分（域名前的用户名），域名由页面自己拼；写完整 UPN 会被
     # 规整回本地部分。所以这里要和页面保持一致，否则读回校验永远对不上。
     want_user = args.username.split("@")[0] if "@" in args.username else args.username
     got_user, pwd_len = "", -1
@@ -437,11 +475,11 @@ def main() -> int:
         # 已经对了就别再碰它 —— 页面上还有 150x20 的隐形辅助框，写进去等于白写。
         current = read_input_value(driver, "text")
         if want_user and current != want_user:
-            got_user = fill_username(driver, want_user)
+            got_user = fill_field(driver, "text", want_user)
         else:
             got_user = current
         # 写账号框可能把密码清空，所以密码永远最后填，并且用真实按键事件。
-        pwd_len = fill_password_keys(driver, args.password)
+        pwd_len = len(fill_field(driver, "password", args.password))
         if pwd_len > 0 and (not want_user or got_user == want_user):
             break
         print(f"fields unstable after fill (user={got_user!r} pwd_len={pwd_len}), retry {attempt + 1}")
@@ -453,7 +491,7 @@ def main() -> int:
         print(f"username-not-set: expected {want_user!r} got {got_user!r}")
         return 12
     # 点登录前再确认：任何意外的重渲染都可能把密码清掉
-    if fill_password_keys(driver, args.password) <= 0:
+    if len(fill_field(driver, "password", args.password)) <= 0:
         print("password-cleared-before-submit")
         return 12
     if not click_login(driver):
