@@ -153,6 +153,75 @@ curl -x socks5h://127.0.0.1:1081 telnet://<内网host>:<port>   # 应能握手
 `ATRUST_HEALTH_TARGET`（环境变量或 `runtime.env` 均可）；两个地方都没有配置时只做
 SOCKS 存活探测并明确标注"未做端到端验证"，不会拿占位地址当真实目标去判死。
 
+### 4.6 免代理访问内网（gost 透明路由）
+
+隧道起来后，只有显式带 `-x socks5h://127.0.0.1:1081` 的程序才走内网。
+若希望 `psql`、JDBC、Go 程序等**不加任何代理参数**就能连 `172.18.64.0/24`、`172.18.65.0/24`，
+用 gost 的 `red` 监听器 + `nat REDIRECT` 做本机透明代理。
+
+完整链路是双跳：本机 → `gost red`(127.0.0.1:8421) → aTrust SOCKS5(127.0.0.1:1081) → 内网 SS 节点 → 目标。
+第二跳必须经过第一跳，因为 SS 节点本身就在内网；因此宿主侧只会直连 `127.0.0.1:1081`，
+不会自己向 `172.18.x` 发起 TCP，**透明代理不会自我迴圈，不需要 `so_mark`**。
+
+`~/.config/gost/gost.yml` 里加一个服务（与 `socks5` 服务共用同一个 `chain`）：
+
+```yaml
+services:
+  - name: socks5
+    addr: ":8899"
+    handler: {type: socks5, chain: atrust-ss-chain}
+    listener: {type: tcp}
+
+  - name: atrust-red
+    addr: ":8421"
+    handler: {type: red, chain: atrust-ss-chain}
+    listener: {type: red}
+```
+
+然后建立 nat 规则：
+
+```bash
+sudo bash scripts/atrust-route-sync.sh up
+sudo ATRUST_HEALTH_TARGET=<内网host:5432> bash scripts/atrust-route-sync.sh status
+```
+
+规则内容（脚本维护名为 `ATRUST_RED` 的链）：
+
+```
+-A OUTPUT -p tcp -j ATRUST_RED -m comment --comment atrust-lite-gateway
+-A ATRUST_RED -d 127.0.0.0/8      -j RETURN
+-A ATRUST_RED -d 172.18.64.0/24   -p tcp -j REDIRECT --to-ports 8421
+-A ATRUST_RED -d 172.18.65.0/24   -p tcp -j REDIRECT --to-ports 8421
+```
+
+几个刻意的设计：
+
+- **fail-closed**：gost 没起来时规则照样装，内网连接直接被拒，而不是从默认网关漏到公网。
+- **幂等**：`up` 可反复执行，`OUTPUT` 跳转只会有一条；`down` 精确拆除。
+- **开机自启**：`gost.service` 是用户级服务，`loginctl enable-linger <user>` 后才能开机自启；
+  再加一个 oneshot 单元在早期把规则装上（与 gost 解耦，靠 fail-closed 兜底）：
+
+```bash
+# /etc/systemd/system/atrust-route.service
+[Unit]
+Description=aTrust lite gateway transparent route
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/bash /opt/atrust-lite-gateway/scripts/atrust-route-sync.sh up
+ExecStop=/usr/bin/bash /opt/atrust-lite-gateway/scripts/atrust-route-sync.sh down
+
+[Install]
+WantedBy=multi-user.target
+```
+
+> 只覆盖本机 `OUTPUT` 链（TCP）。容器内进程走 `FORWARD`，不在此范围；
+> 需要时把 `REDIRECT` 加到 `PREROUTING` 并打开网桥的 `route_localnet`，
+> 但那会让容器能访问宿主 `127.0.0.1`，默认不做。
+
 ## 5. 自愈
 
 把 `--check` 挂到定时任务上，隧道断了自动重登：
@@ -192,3 +261,8 @@ WantedBy=timers.target
   完整的免浏览器登录没有打通，不要在这里浪费时间。
 - 宿主上如果还跑着原生 aTrust 客户端，两边会抢 `/dev/net/tun` 和设备注册信息。
   二选一。
+- **docker 默认网段会吞掉内网路由**。若宿主上有 docker 网络落在 `172.18.0.0/16`
+  （很常见），它的直连路由比 aTrust 下发的更具体，会优先命中，表现为"内网完全不通"。
+  把该网络改到别的网段再重建即可（`172.29.0.0/16` 之类）。用
+  `ip route get <内网host>` 确认命中的是哪条路由。
+- 透明路由只覆盖宿主 `OUTPUT` 链的 TCP。UDP 与容器内流量不在此范围。
