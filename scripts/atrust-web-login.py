@@ -275,14 +275,35 @@ def ensure_agreement(driver) -> bool:
     return AGREE_CLASS in (lbl.get_attribute("class") or "")
 
 
+LOGIN_LABELS = {"登录", "登陆", "立即登录", "login", "log in", "signin", "sign in"}
+
+
 def click_login(driver) -> bool:
+    """点登录按钮。
+
+    门户会按浏览器语言切换中英文，只匹配"登录"会在英文界面下静默失败（点了没反应，
+    也不报错），所以中英标签都要覆盖，最后再退回"表单里唯一的主按钮"。
+    """
     for b in driver.find_elements(By.XPATH, "//button"):
         try:
-            if b.is_displayed() and (b.text or "").strip().replace(" ", "") == "登录":
+            if not b.is_displayed():
+                continue
+            label = (b.text or "").strip().replace(" ", "").lower()
+            if label in LOGIN_LABELS:
                 b.click()
                 return True
         except Exception:
             continue
+    # 兜底：登录面板里最宽的那个按钮
+    try:
+        cands = [b for b in driver.find_elements(By.CSS_SELECTOR, ".login-panel button, .login-form button")
+                 if b.is_displayed()]
+        if cands:
+            widest = max(cands, key=lambda b: b.rect["width"])
+            widest.click()
+            return True
+    except Exception:
+        pass
     return False
 
 
