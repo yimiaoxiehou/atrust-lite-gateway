@@ -138,6 +138,59 @@ bash scripts/atrust-relogin.sh --coords "132,78 156,97 78,31"
 成功后 `tid` / `tid.sig` 会存进 `/root/.atrust-data/atrust-web-session.json`
 （宿主侧 `/srv/atrust-autologin/root/.atrust-data/`）。
 
+### 4.4b 二次认证（动态密码 / Radius Token）
+
+密码通过后，服务端可能再要求一道二次认证：
+
+```
+auth/psw  → code:0 "Password-based authentication succeeded"
+auth/authCheck → nextService: auth/token   # 动态密码认证
+auth/token → code:0, onlineInfo.isOnline=true
+```
+
+这一页的界面细节容易踩坑：
+
+- 提交按钮在英文界面下就是 **`OK`**，不带"登录/确定"字样，正则只匹配中文会漏
+- 有一个 **「同浏览器 7 天免二次认证」** 勾选框，勾上后服务端下发
+  `<unitid>secondaryId<user>`（有效期 7 天）。这组 cookie 已纳入复用名单，
+  带上它后面 7 天就不用再收动态密码
+- 动态密码是 RADIUS 令牌，时效很短，拿到码要立刻提交
+
+```bash
+# 有 TOTP base32 密钥就能全自动
+echo 'ATRUST_TOTP_KEY=<base32>' >> /etc/atrust-vpn/runtime.env
+```
+
+### 4.4c Cookie 卫生：别把上一轮的会话留着
+
+这是最费时间的一个坑，写在这里省得重复踩：
+
+**把上一次登录留下的 `sid` / `sid-legacy` / `straceid` / `sdp_limit_auth_tag`
+（以及它们的 `.sig`）留在浏览器里，服务端会拿到互相矛盾的会话标识，
+把完全正确的密码判成「用户名或密码错误，您还有 N 次尝试的机会」。**
+
+注意它有两条特征，很容易误判成密码错了：
+
+- 服务端确实返回密码错误，还会**扣减尝试次数**
+- `authConfig` 返回 `domains: ["local","kingdee.gbl"]`、`defaultDomain: local`，
+  看起来很像"认证域选错"，但实际 `rememberFirstAuth` 是正确的 `kingdee.gbl`/ldap
+
+判据是：只带 `tid`/`tid.sig` 重来一次，同一个密码就 `code:0` 通过。
+所以复用的白名单只保留长期凭据（`tid`、`tid.sig`、`secondaryId` 系列），
+短会话一律让服务端重新签发。
+
+清理方式（保留长期凭据）：
+
+```bash
+# 在容器内，对着活着的浏览器执行
+python3 - <<'PY'
+# 删除除 tid/tid.sig/secondaryId 之外的全部 cookie，然后 Page.reload
+PY
+```
+
+> 排查顺序建议：先清 cookie 再怀疑密码。否则一次落 1 次尝试机会，
+> 逼近账号锁定阈值。
+
 ### 4.5 验证
 
 ```bash

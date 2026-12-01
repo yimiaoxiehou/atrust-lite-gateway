@@ -43,13 +43,21 @@ from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
-from selenium.webdriver.common.keys import Keys
 
 CAPTCHA_W, CAPTCHA_H = 272, 192
 AGREE_CLASS = "ix-checkbox-checked"
 DEFAULT_SESSION_FILE = "/root/.atrust-data/atrust-web-session.json"
-# 会话复用只认这几个；其余（sid 等）交给服务端重新签发更稳。
+# 会话复用只认长期凭据，其余（sid / sid-legacy / straceid / sdp_limit_auth_tag）
+# 一律交给服务端重新签发。
+#
+# 这不是洁癖：2026-12-01 实测，把上一次的 sid 等短会话留在浏览器里，
+# 服务端拿到互相矛盾的会话标识，会把**正确的密码**判成
+# 「用户名或密码错误，您还有 N 次尝试的机会」，白烧尝试次数。
+# 判据是 auth/psw 明明返回 code:0，而改回只带 tid 重登就一次通过。
 REUSE_COOKIES = ("tid", "tid.sig")
+# 「同浏览器 7 天免二次认证」的凭据，名字形如 <unitid>secondaryId<user>[/.sig]，
+# 有效期 7 天；不带上就每次登录都要再收一次动态密码。
+REUSE_COOKIE_PATTERN = "secondaryId"
 
 
 # ------------------------------------------------------------------ TOTP
@@ -88,9 +96,13 @@ def is_logged_in(driver) -> bool:
     return "login" not in path and "auth" not in path
 
 
+def is_reuse_cookie(name: str) -> bool:
+    return name in REUSE_COOKIES or REUSE_COOKIE_PATTERN in name
+
+
 def save_session(driver, path: str) -> int:
     host = driver.execute_script("return location.hostname")
-    cookies = [c for c in driver.get_cookies() if c.get("name") in REUSE_COOKIES]
+    cookies = [c for c in driver.get_cookies() if is_reuse_cookie(c.get("name", ""))]
     if not cookies:
         return 0
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -125,24 +137,6 @@ def restore_session(driver, path: str) -> int:
         driver.refresh()
         time.sleep(2.5)
     return n
-
-
-def find_password_input(driver):
-    for el in driver.find_elements(By.CSS_SELECTOR, "input[type='password']"):
-        if el.is_displayed():
-            return el
-    return None
-
-
-def find_username_input(driver):
-    for el in driver.find_elements(By.CSS_SELECTOR, "input[type='text']"):
-        ph = el.get_attribute("placeholder") or ""
-        if el.is_displayed() and "请输入" in ph and "密码" not in ph:
-            return el
-    for el in driver.find_elements(By.CSS_SELECTOR, "input[type='text']"):
-        if el.is_displayed():
-            return el
-    return None
 
 
 def read_input_value(driver, kind: str) -> str:
@@ -202,73 +196,6 @@ def fill_field(driver, kind: str, text: str) -> str:
     return read_input_value(driver, kind)
 
 
-def type_into(driver, el, text: str, kind: str = "text") -> str:
-    """聚焦元素后用真实键盘事件整体替换内容，返回写入后的 value。
-
-    比 el.send_keys 稳：元素被重渲染替换时 WebElement.send_keys 会打进失效节点，
-    而 ActionChains 走的是"当前焦点 + 键盘"，重渲染后焦点仍在同一个框里。
-    真实按键也是唯一能让 Vue 的 model 同步的方式——只改 DOM 的 value 时点登录会
-    被判定成"未输入密码"。
-    """
-    el.click()
-    ActionChains(driver).key_down(Keys.CONTROL).send_keys("a").key_up(Keys.CONTROL) \
-        .send_keys(Keys.DELETE).perform()
-    time.sleep(0.15)
-    ActionChains(driver).send_keys(text).perform()
-    time.sleep(0.25)
-    return read_input_value(driver, kind)
-
-
-def fill_username(driver, username: str) -> str:
-    for _ in range(2):
-        el = find_username_input(driver)
-        if el is None:
-            break
-        got = type_into(driver, el, username)
-        if got == username:
-            return got
-        # 键盘没写进去时退回 JS 原生 setter
-        got = fill_username_js(driver, username)
-        if got == username:
-            return got
-        time.sleep(1)
-    return ""
-
-
-def fill_username_js(driver, username: str) -> str:
-    """用 JS 原生 setter 写账号框，返回实际写入的值。
-
-    为什么不用 send_keys：账号框一被 focus/clear 就触发 Vue 重渲染，WebElement
-    句柄失效，send_keys 打进一个已被替换的节点，读回来是空字符串。
-    """
-    js = """
-    const args = arguments[0];
-    const inputs = Array.from(document.querySelectorAll('input')).filter(i => i.type === 'text');
-    const user = inputs.find(i => /账号|账户|用户名|account|username/i.test(i.placeholder || ''))
-      || inputs.sort((a, b) => b.getBoundingClientRect().width - a.getBoundingClientRect().width)[0];
-    if (!user) return '';
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-    setter.call(user, args.username);
-    user.dispatchEvent(new Event('input', {bubbles: true}));
-    user.dispatchEvent(new Event('change', {bubbles: true}));
-    return user.value;
-    """
-    return driver.execute_script(js, {"username": username}) or ""
-
-
-def fill_password_keys(driver, password: str) -> int:
-    """用真实键盘事件填密码，返回 DOM 里密码的长度。
-
-    密码框必须走 send_keys：JS setter 只改 DOM 的 value，Vue 的 model 不会更新，
-    点登录时页面仍判定"未输入密码"。真实按键事件才能同步到组件状态。
-    """
-    el = find_password_input(driver)
-    if el is None:
-        return -1
-    got = type_into(driver, el, password, kind="password")
-    return len(got)
-
-
 def wait_login_form(driver, timeout: float = 25.0) -> bool:
     """等登录表单真正渲染出来（有可见的文本输入框）。
 
@@ -314,6 +241,38 @@ def ensure_agreement(driver) -> bool:
 
 
 LOGIN_LABELS = {"登录", "登陆", "立即登录", "login", "log in", "signin", "sign in"}
+
+
+def tick_secondary_remember(driver) -> str:
+    """勾选二次认证页的「同浏览器 7 天免二次认证」。
+
+    勾上之后服务端会下发 <unitid>secondaryId<user> 这组有效期 7 天的 cookie，
+    save_session 会一并存下来，省掉接下来 7 天的动态密码。
+    """
+    return driver.execute_script("""
+        const boxes = Array.from(document.querySelectorAll('input[type=checkbox]'));
+        const cb = boxes.find(i => i.closest('.ix-checkbox')) || boxes[0];
+        if (!cb) return 'not-found';
+        const box = cb.closest('.ix-checkbox') || cb;
+        const on = () => box.className.includes('checked') || cb.checked;
+        if (!on()) { box.click(); }
+        return on() ? 'checked' : 'still-unchecked';""")
+
+
+def click_secondary_ok(driver) -> bool:
+    """二次认证页的提交按钮在英文界面下就是 "OK"，不带"登录"字样。"""
+    labels = {"ok", "确定", "提交", "完成", "continue", "confirm", "submit", "next", "下一步"}
+    for b in driver.find_elements(By.XPATH, "//button"):
+        try:
+            if not b.is_displayed():
+                continue
+            label = (b.text or "").strip().replace(" ", "").lower()
+            if label in labels:
+                b.click()
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def click_login(driver) -> bool:
@@ -383,23 +342,6 @@ def click_captcha(driver, coords: list[tuple[int, int]]) -> None:
         dy = int(y * sy - rect["height"] / 2)
         ActionChains(driver).move_to_element_with_offset(img, dx, dy).click().perform()
         time.sleep(0.4)
-
-
-def fill_totp(driver, code: str) -> bool:
-    for el in driver.find_elements(By.CSS_SELECTOR, "input"):
-        if not el.is_displayed():
-            continue
-        ph = (el.get_attribute("placeholder") or "") + (el.get_attribute("maxlength") or "")
-        if "动态" in ph or "口令" in ph or el.get_attribute("maxlength") == "6":
-            el.click()
-            el.clear()
-            el.send_keys(code)
-            for b in driver.find_elements(By.XPATH, "//button"):
-                if b.is_displayed() and (b.text or "").strip() in ("确定", "提交", "登录"):
-                    b.click()
-                    return True
-            return True
-    return False
 
 
 # ------------------------------------------------------------------ main
@@ -504,20 +446,26 @@ def main() -> int:
         print('用 --coords "x1,y1 x2,y2 x3,y3" 重跑')
         return 10
 
-    # 4. 可能要 TOTP
+    # 4. 二次认证：动态密码（Radius Token）或 TOTP
     time.sleep(1.5)
     if not is_logged_in(driver):
         body = page_body(driver)
         totp_inputs = [e for e in driver.find_elements(By.CSS_SELECTOR, "input[maxlength='6']")
                        if e.is_displayed()]
-        needs_totp = bool(re.search(r"动态口令|动态密码|二次验证", body)) or bool(totp_inputs)
+        needs_totp = bool(re.search(r"动态口令|动态密码|二次验证|secondary authentication", body, re.I)) \
+            or bool(totp_inputs)
         if needs_totp:
             if not args.totp_key:
                 print("need-totp (未提供 --totp-key):", body[:160].replace("\n", " | "))
                 return 11
+            # 「同浏览器 7 天免二次认证」：勾上，能省掉后面 7 天的动态密码
+            print("otp-remember-7d:", tick_secondary_remember(driver))
             code = totp_now(args.totp_key)
-            print("totp:", code, "filled:", fill_totp(driver, code))
-            for _ in range(20):
+            print("totp:", code, "filled:", fill_field(driver, "text", code))
+            if not click_secondary_ok(driver):
+                print("secondary-ok-button-not-found")
+                return 12
+            for _ in range(30):
                 time.sleep(0.5)
                 if is_logged_in(driver):
                     break
