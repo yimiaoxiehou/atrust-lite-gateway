@@ -100,6 +100,40 @@ def is_reuse_cookie(name: str) -> bool:
     return name in REUSE_COOKIES or REUSE_COOKIE_PATTERN in name
 
 
+def dedupe_cookies(driver) -> int:
+    """同名 cookie 只保留一条，返回删除条数。
+
+    服务端收到同名多值（典型是 sid / sid-legacy / straceid 各两条，
+    分别挂在 atrust.kingdee.com 和 .kingdee.com 上）会取到互相矛盾的会话标识，
+    然后把完全正确的密码判成「用户名或密码错误」，还照扣尝试次数。
+
+    2026-12-01 复现三次：清掉同名重复后同一个密码立刻 code:0。
+    所以提交前必须做这一步，不能指望服务端自己挑。
+    """
+    try:
+        got = driver.execute_cdp_cmd(
+            "Network.getCookies", {"urls": ["https://atrust.kingdee.com/portal/"]})
+    except Exception:
+        return 0
+    by_name: dict[str, list[dict]] = {}
+    for c in got.get("cookies", []):
+        by_name.setdefault(c.get("name", ""), []).append(c)
+    removed = 0
+    for name, group in by_name.items():
+        if len(group) < 2:
+            continue
+        # 保留 domain 最具体的那条（atrust.kingdee.com 比 .kingdee.com 具体）
+        group.sort(key=lambda c: len(c.get("domain") or ""), reverse=True)
+        for c in group[1:]:
+            try:
+                driver.execute_cdp_cmd("Network.deleteCookies", {
+                    "name": name, "domain": c.get("domain"), "path": c.get("path", "/")})
+                removed += 1
+            except Exception:
+                pass
+    return removed
+
+
 def save_session(driver, path: str) -> int:
     host = driver.execute_script("return location.hostname")
     cookies = [c for c in driver.get_cookies() if is_reuse_cookie(c.get("name", ""))]
@@ -432,6 +466,10 @@ def main() -> int:
     if want_user and got_user != want_user:
         print(f"username-not-set: expected {want_user!r} got {got_user!r}")
         return 12
+    # 提交前清掉同名 cookie：否则服务端会把正确密码判成错误（见 dedupe_cookies 注释）
+    dropped = dedupe_cookies(driver)
+    if dropped:
+        print(f"deduped {dropped} duplicate cookies")
     # 点登录前再确认：任何意外的重渲染都可能把密码清掉
     if len(fill_field(driver, "password", args.password)) <= 0:
         print("password-cleared-before-submit")
