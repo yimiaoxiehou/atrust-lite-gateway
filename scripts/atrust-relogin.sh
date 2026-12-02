@@ -22,6 +22,9 @@ CONTAINER="${ATRUST_CONTAINER:-atrust-autologin}"
 ENV_FILE="${ATRUST_ENV_FILE:-/etc/atrust-vpn/runtime.env}"
 SOCKS_HOST="${ATRUST_SOCKS_HOST:-127.0.0.1}"
 SOCKS_PORT="${ATRUST_SOCKS_PORT:-1081}"
+# 是否要求"客户端确实挂了内网路由"才算健康。默认要求，避免被同机其它代理的
+# 连通性骗过去（详见 tunnel_connected 注释）。
+TUNNEL_GATE="${ATRUST_TUNNEL_GATE:-1}"
 # 隧道健康检查目标（内网任意可达的 host:port）。优先取环境变量，其次 runtime.env。
 # 两者都没有时不做 TCP 探测，只做 SOCKS 存活探测——宁可报"未验证"，也不要拿一个
 # 编造出来的地址当真实目标（那会稳定产生假阴性的 tunnel-down）。
@@ -80,13 +83,32 @@ except Exception:
 PY
 }
 
+tunnel_connected() {
+  # 隧道是否真的连上，看客户端有没有把内网路由挂到 utun* 上。
+  #
+  # 为什么不能只靠"能连到目标"：本机若还有别的代理（Mihomo / sing-box TUN 等）
+  # 把同一段内网路由兜着，那么 aTrust 明明没登录，SOCKS 探测照样通，
+  # watchdog 会一直以为健康、永远不重登（2026-12-02 实测踩到）。
+  # 确需关闭这道闸（例如网关走非 TUN 的代理模式）就设 ATRUST_TUNNEL_GATE=0。
+  [[ "${TUNNEL_GATE}" == "1" ]] || return 0
+  # 先把输出收进变量再 grep：直接 `docker exec ... | grep -q` 会让 grep 提前退出，
+  # docker 收到 SIGPIPE 返回 141，被 pipefail 判成整体失败 —— 隧道明明是通的也报 down。
+  local routes
+  routes="$(docker exec "$CONTAINER" sh -c \
+    'ip route show table 2 2>/dev/null; ip route show 2>/dev/null' 2>/dev/null || true)"
+  grep -q 'dev utun' <<< "${routes}"
+}
+
 probe_ok() {
+  if ! tunnel_connected; then
+    return 1
+  fi
   if [[ -n "${HEALTH_TARGET}" ]]; then tunnel_ok; else liveness_ok; fi
 }
 
 probe_label() {
-  if [[ -n "${HEALTH_TARGET}" ]]; then printf 'socks %s:%s -> %s' "$SOCKS_HOST" "$SOCKS_PORT" "$HEALTH_TARGET"
-  else printf 'socks %s:%s（未配置 ATRUST_HEALTH_TARGET，仅存活探测）' "$SOCKS_HOST" "$SOCKS_PORT"; fi
+  if [[ -n "${HEALTH_TARGET}" ]]; then printf 'tunnel + socks %s:%s -> %s' "$SOCKS_HOST" "$SOCKS_PORT" "$HEALTH_TARGET"
+  else printf 'tunnel + socks %s:%s（未配置 ATRUST_HEALTH_TARGET，仅存活探测）' "$SOCKS_HOST" "$SOCKS_PORT"; fi
 }
 
 if probe_ok; then

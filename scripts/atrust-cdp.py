@@ -261,7 +261,17 @@ def cmd_otp(p: Page, code: str) -> None:
 
 def cmd_save(p: Page) -> None:
     r = p.call("Network.getCookies", {"urls": [PORTAL]})
-    cookies = [c for c in r.get("cookies", []) if trust_cookie(c["name"])]
+    # 按名去重：同名多值回注进浏览器会让服务端拿到矛盾的会话标识，
+    # 进而把正确密码判成错误（见 dedupe_cookies 那段说明）。
+    picked: dict[str, dict] = {}
+    for c in r.get("cookies", []):
+        if not trust_cookie(c["name"]):
+            continue
+        name = c["name"]
+        old = picked.get(name)
+        if old is None or len(c.get("domain") or "") > len(old.get("domain") or ""):
+            picked[name] = c
+    cookies = list(picked.values())
     if not cookies:
         print("没有可保存的长期凭据")
         return
